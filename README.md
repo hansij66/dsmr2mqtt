@@ -19,7 +19,6 @@ A typical MQTT message broadcast looks like:
 "V1":226.0,
 "V2":232.0,
 "V3":229.0,
-"database":"dsmr",
 "el_consumed":24488767.0,
 "el_returned":21190375.0,
 "p_consumed":1130.0,
@@ -29,13 +28,10 @@ A typical MQTT message broadcast looks like:
 }
 ```
 
-A virtual DSMR parameter is implemented (el_consumed and el_returned, which is sum of tarif1 and tarif2 (night/low en day/normal tariff)) - as some have a dual tarif meter, while energy company administratively considers this as a mono tarif meter.
+A virtual DSMR parameter is implemented (el_consumed and el_returned, which is sum of tariff1 and tariff2 (night/low en day/normal tariff)) - as some have a dual tariff meter, while energy company administratively considers this as a mono tariff meter.
 
 ## Requirements
-Install following python3 libraries
-* paho-mqtt
-* pyserial
-* persist-queue
+Install following python3 libraries: see requirements.txt
 
 ## Test the P1 adapter & USB connection:
 Test if P1 adapter is functional and is providing dsmr data by running in a bash shell:
@@ -59,7 +55,7 @@ Test if P1 adapter is functional and is providing dsmr data by running in a bash
   ```
 
 ## Installation & Configuration
-* Install Python3 packages per recommendation for your distro
+* Install Python3 packages per recommendation for your distro and create a python venv
 * Install from github and configure:
   * mkdir & cd to your install location 
   * git clone https://github.com/hansij66/dsmr2mqtt.git
@@ -94,8 +90,8 @@ Set `PRODUCTION = False` in `config.py` to use the simulation file. No P1/serial
 
 Tested under Debian/Raspbian.
 Tested with DSMR v5.0 meter in Netherlands and Belgium. For other DSMR versions, `dsmr50.py` needs to be adapted.
-For all SMR specs, see [netbeheer](https://www.netbeheernederland.nl/dossiers/slimme-meter-15/documenten)
-For Belgium/Fluvius, open your P1 port through [Fluvius portal](https://mijn.fluvius.be/): 
+For all DSMR specs, see [netbeheer](https://www.netbeheernederland.nl/dossiers/slimme-meter-15/documenten)
+For Belgium/Fluvius, open your P1 port through [Fluvius portal](https://mijn.fluvius.be/).
 
 For encrypted P1/dsmr, there is a [fork](https://github.com/wehrmannit/dsmr2mqtt) available.
 
@@ -103,6 +99,12 @@ For encrypted P1/dsmr, there is a [fork](https://github.com/wehrmannit/dsmr2mqtt
 GPL v3
 
 ## Versions
+5.0.0
+* Support for MQTT v5 and paho-mqtt v2.x
+* Integrated various pull requests/forks:
+** MrMark97
+** lau85
+
 4.0.2
 * Adapt systemd for python venv
 

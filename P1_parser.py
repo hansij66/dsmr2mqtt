@@ -22,6 +22,8 @@ import copy
 import re
 import time
 import json
+import math
+
 import config as cfg
 import dsmr50 as dsmr
 
@@ -38,7 +40,7 @@ class ParseTelegrams(threading.Thread):
   """
   """
 
-  def __init__(self, trigger, stopper, mqtt, telegram):
+  def __init__(self, trigger, stopper, mqtt, telegram) -> None:
     """
     Args:
       :param threading.Event() trigger: signals that new telegram is available
@@ -54,73 +56,134 @@ class ParseTelegrams(threading.Thread):
     self.__mqtt = mqtt
     self.__prev_ts = 0
 
-    assert cfg.MQTT_MAXRATE > 0, "MQTT_MAXRATE outside range 1.3600"
-    assert cfg.MQTT_MAXRATE <= 3600, "MQTT_MAXRATE outside range 1.3600"
+    assert cfg.MQTT_MAXRATE > 0, "MQTT_MAXRATE outside range 1...3600"
+    assert cfg.MQTT_MAXRATE <= 7200, "MQTT_MAXRATE outside range 1...7200"
+
     self.__min_ts_interval = int(3600 / cfg.MQTT_MAXRATE)
 
-    # Count number of topics which will always be included in MQTT json
-    # timestamp key:value topic
-    self.__nroftopics = 1
+    # number of MQTT messages published
+    self.__nrof_published_mqtt_messages = 0
 
-    logger.debug(f"NROF = {self.__nroftopics}")
+    # logger.debug(f"NROF = {self.__nroftopics}")
+    logger.debug("<<")
+    return
 
-  def __del__(self):
+  def __del__(self) -> None:
     logger.debug(">>")
+    return None
 
-  def __publish_telegram(self, listofjsondicts):
+  def __publish_telegram(self, listofjsondicts) -> None:
+    """
+    Publishes dictionaries to MQTT after preparing their payloads.
+
+    Three dictionaries are expected to be included in the listofjsondicts,
+    identified by key:value pair "topic:dictionary name" (defined in dsmr50.py):
+    * system
+    * el
+    * gas
+
+    Each dictionary is expected to contain a key "topic" to determine the MQTT
+    destination.
+    Each dictionary is expected to contain a key "timestamp".
+
+    The Key "topic" & value is removed before serialization so it is not
+    included in the published payload.
+
+    Dictionaries that contain no publishable data after mandatory metadata fields are excluded.
+
+    Args:
+      listofjsondicts (list[dict[str, Any]]): Dictionaries containing a
+        topic entry and payload data to publish.
+
+    Returns:
+      No value is returned.
+    """
+
+    logger.debug(f"Publishing listofjsondicts {listofjsondicts}")
+
     # publish the dictionaries per topic
     for d in listofjsondicts:
       topic = d["topic"]
 
-      # remove topic key:value pair, otherwise it will be packed in the mqtt json
+      # remove topic:value pair, otherwise it will be packed in the mqtt json
       d.pop("topic")
 
-      # There is always a timestamp key:value and a database:influxdb in the dictionary (len = 2)
-      # If there are no other key-value pairs, skip publishing to MQTT
-      if len(d) > self.__nroftopics:
+      # There is always a timestamp key:value
+      # There should be at least one other key:value pair.
+      if len(d) > 1:
+        logger.debug(f"LEN {len(d)}")
         topic = cfg.MQTT_TOPIC_PREFIX + "/" + topic
 
         # make resilient against double forward slashes in topic
         topic = topic.replace('//', '/')
         message = json.dumps(d, sort_keys=True, separators=(',', ':'))
+
         self.__mqtt.do_publish(topic, message, retain=False)
-    return
+    return None
 
-  def __decode_telegram_element(self, index, element, ts, listofjsondicts):
-    # logger.debug(f">> index={index};  element={element}")
+  def __decode_telegram_element(self, obis_code: str, element: str, ts: int, listofjsondicts) -> None:
+    """
+    Decodes a DSMR telegram element into an MQTT-ready dictionary structure.
 
+    Uses the DSMR definition associated with the supplied OBIS code to extract,
+    convert, scale, and normalize a value from a telegram element. The decoded value
+    is written under the configured MQTT tag in the dictionary matching the
+    configured MQTT topic. If no dictionary exists for that topic, a new one is
+    created with the provided timestamp before the decoded value is added.
+
+    Args:
+      obis_code (str): OBIS code used to select the DSMR parsing and conversion
+        definition.
+      element (str): Raw telegram element containing the value to decode.
+      ts (int): Timestamp assigned to a newly created topic dictionary.
+      listofjsondicts (list[dict[str, Any]]): Mutable collection of MQTT topic
+        dictionaries updated with the decoded value.
+
+    Returns:
+      Always returns None.
+
+    Raises:
+      None.
+    """
     try:
       # Extract result from telegram element, based on dsmr definition
       # Cast result to type defined in dsmr50
       # .....this is normally "dangerous", as you can define any python function....but it is hardcoded
       # in dsmr50.py file, which should be read-only for regular users
-      cast = dsmr.definition[index][dsmr.DATATYPE]
-      dsmr_data = re.match(dsmr.definition[index][dsmr.REGEX], element).group(1)
+      cast = dsmr.definition[obis_code][dsmr.DATATYPE]
+      dsmr_data = re.match(dsmr.definition[obis_code][dsmr.REGEX], element).group(1)
 
       # multiplication factor for data, eg to convert kW to W
-      multiply = dsmr.definition[index][dsmr.MULTIPLICATION]
+      multiply = dsmr.definition[obis_code][dsmr.MULTIPLICATION]
 
       # dict & json pair
       # tag:data
       # If type is string, there is no multiplication factor
       if cast != "str":
         data = eval(cast)(dsmr_data) * eval(cast)(multiply)
+
+        if cast == "float":
+          data = round(data, 3)
+
       else:
         data = eval(cast)(dsmr_data)
-        # logger.debug(f"CAST = {}")
+
+      # validate value for zero, compare data == 0 (but with margins, as it is a float)
+      if math.isclose(float(data), 0, rel_tol=1e-4) and int(dsmr.definition[obis_code][dsmr.ZERO_ALLOWED]) == 0:
+        logger.error(f"ERROR ERROR: value is zero and not allowed for obis code {obis_code}; IGNORE")
+        return None
 
       # dict & json pair
       # tag:data
-      tag = str(dsmr.definition[index][dsmr.MQTT_TAG])
+      tag = str(dsmr.definition[obis_code][dsmr.MQTT_TAG])
 
       # MQTT topic
-      topic = str(dsmr.definition[index][dsmr.MQTT_TOPIC])
+      topic = str(dsmr.definition[obis_code][dsmr.MQTT_TOPIC])
 
       # If topic does not exist yet, create & initialize dictionary for this topic;
       # Add tag:data pairs; which will be converted to mqtt json later on.
       # Add dictionary to list
       if not any(dictionary['topic'] == topic for dictionary in listofjsondicts):
-
         dict_element = {"topic": topic, "timestamp": ts}
         listofjsondicts.append(dict_element)
 
@@ -128,17 +191,41 @@ class ParseTelegrams(threading.Thread):
         if dictionary['topic'] == topic:
             dictionary[tag] = data
 
-    except Exception as e:
-      logger.debug(f"Exception {e}")
+    except KeyError:
+      logger.debug(f"Exception: dsmr.definition does not contain a definition for obis code {obis_code}, "
+                   f"while it is in the received telegram.")
       pass
 
-  def __decode_telegrams(self, telegram):
+    except Exception as e:
+      logger.debug(f"Unknown Exception {e} for obis code = {obis_code}")
+      pass
+
+    return None
+
+  def __decode_telegrams(self, telegram) -> None:
     """
+    Decode a telegram into publishable message payloads and publish them when the
+    configured transmission interval allows processing.
+
+    The telegram is processed element by element. Each element is inspected for an
+    OBIS-style identifier, decoded into an output payload, and collected for
+    publication. Elements that cannot be parsed are ignored so that headers,
+    checksums, empty lines, or unsupported lines do not stop processing.
+
+    A listofjsondicts is created, identified by key:value pair "topic:dictionary name":
+    * system
+    * el
+    * gas
+
     Args:
-      :param list telegram:
+      telegram (Iterable[str]): Telegram lines or elements to decode.
 
     Returns:
+      Always returns None.
 
+    Raises:
+      This method does not intentionally raise exceptions for malformed telegram
+      elements.
     """
     logger.debug(f">>")
 
@@ -154,16 +241,28 @@ class ParseTelegrams(threading.Thread):
     if (ts - self.__prev_ts) > self.__min_ts_interval:
       self.__prev_ts = ts
 
+      # add this virtual entry in the dsmr telegram
+      self.__nrof_published_mqtt_messages += 1
+      line = f"0-0:0.0.0({self.__nrof_published_mqtt_messages})"
+      telegram.append(line)
+
+      logger.debug(f"{line} !!TELEGRAM!!: {telegram}")
+
       for element in telegram:
         try:
-          # Extract the identifier (eg "1-0:1.8.1") of the element
+          # Extract the obis code (eg "1-0:1.8.1") of the element
           # and use this as index for dsmr.definition
-          index = re.match(r"(\d{0,3}-\d{0,3}:\d{0,3}\.\d{0,3}\.\d{0,3}).*", element).group(1)
-          self.__decode_telegram_element(index, element, ts, listofjsondicts)
+          obis_code = re.match(r"(\d{0,3}-\d{0,3}:\d{0,3}\.\d{0,3}\.\d{0,3}).*", element).group(1)
+          self.__decode_telegram_element(obis_code, element, ts, listofjsondicts)
+
+        except AttributeError:
+          # To handle empty lines or lines not matching dsmr definitions (checksum, header, empty line)
+          logger.debug(f"Exception NoneType for element: {element}, empty line or not matching dsmr definition")
+          pass
 
         except Exception as e:
-          logger.debug(f"Exception {e}")
           # To handle empty lines or lines not matching dsmr definitions (checksum, header, empty line)
+          logger.debug(f"Exception {e} for element {element}")
           pass
 
       logger.debug(f"DICT = {listofjsondicts}")
@@ -171,9 +270,10 @@ class ParseTelegrams(threading.Thread):
       self.__publish_telegram(listofjsondicts)
     else:
       logger.debug(f"Telegram is skipped; time elapsed since last MQTT message = {(ts - self.__prev_ts)}")
-    return
 
-  def run(self):
+    return None
+
+  def run(self) -> None:
     logger.debug(">>")
 
     while not self.__stopper.is_set():
@@ -192,3 +292,4 @@ class ParseTelegrams(threading.Thread):
         self.__decode_telegrams(telegram)
 
     logger.debug("<<")
+    return None

@@ -1,19 +1,9 @@
-#python 3.x (tested with python 3.7)
-
-paho-mqtt
-# Debian: sudo apt-get install python3-paho-mqtt
-# sudo pip3 install paho-mqtt --user
+paho-mqtt >= 2.0.0
+packaging
 
 persist-queue
-# https://pypi.org/project/persist-queue/
-# sudo pip3 install persist-queue --user
 
-pyserial
 # add root (or user which runs script) to group dialout  (/etc/groups)
+pyserial
 
 
-##############################################################################
-# run as sudo <script>
-# as missing python libs which are not available via apt
-# are installed with "sudo pip3 install <package> --user" and libs end up in /root/.local/lib
-##############################################################################

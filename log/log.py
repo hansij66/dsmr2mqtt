@@ -22,6 +22,10 @@ script=os.path.basename(__main__.__file__)
 script=os.path.splitext(script)[0]
 logger = logging.getLogger(script + "." +  __name__)
 ====================================================================
+V2.0.0
+  30-12-2026
+  Improved robustness log file locations
+
 V1.2.0
   11-4-2023
   Restructering directory; __init__.py; no code change
@@ -60,11 +64,15 @@ from logging.handlers import SysLogHandler
 import os
 import sys
 import getpass
+import tempfile
 
 
 currentuser = getpass.getuser()
 
 script = os.path.basename(__main__.__file__)
+
+print(f"script = {script}")
+
 script = os.path.splitext(script)[0]
 
 logger = logging.getLogger(script)
@@ -75,14 +83,14 @@ logger.propagate = False
 
 # Console stdout
 c_handler = logging.StreamHandler(sys.stdout)
-# This setLevel determines wich messages are processed by this handler (assuming it arrives from global logger)
+# This setLevel determines which messages are processed by this handler (assuming it arrives from global logger)
 c_handler.setLevel(logging.DEBUG)
 c_format = logging.Formatter('%(name)s %(levelname)s: FUNCTION:%(funcName)s LINE:%(lineno)d: %(message)s')
 c_handler.setFormatter(c_format)
 logger.addHandler(c_handler)
 
 # Syslog
-if sys.platform == "linux":
+if sys.platform == "linux" and os.path.exists('/dev/log'):
   s_handler = logging.handlers.SysLogHandler(address='/dev/log')
   # This setLevel determines which messages are processed by this handler (assuming it arrives from global logger)
   s_handler.setLevel(logging.INFO)
@@ -92,14 +100,17 @@ if sys.platform == "linux":
   s_handler.setFormatter(s_format)
   logger.addHandler(s_handler)
 
+elif sys.platform == "win32":
+  print("Syslog not available on win32, log to file")
 
-# File
-# Test if /dev/shm is writable otherwise use /tmp
-try:
-  if os.access("/dev/shm", os.W_OK):
-    f_handler = logging.FileHandler(f"/dev/shm/{script}.{currentuser}.log", 'a')
-  else:
-    f_handler = logging.FileHandler(f"/tmp/{script}.{currentuser}.log", 'a')
+  # File based logging to windows temp directory
+  # Test if /dev/shm is writable otherwise use /tmp
+  tempdir = tempfile.gettempdir()
+  logfile = f"{tempdir}/{script}.{currentuser}.log"
+
+  print(f"logfile = {logfile}")
+
+  f_handler = logging.FileHandler(f"{logfile}", 'a')
 
   f_handler.setLevel(logging.ERROR)
   f_format = logging.Formatter('%(name)s[%(process)d] %(levelname)s: '
@@ -107,8 +118,6 @@ try:
                                datefmt='%Y-%m-%d,%H:%M:%S')
   f_handler.setFormatter(f_format)
   logger.addHandler(f_handler)
-except Exception as e:
-  print(f"Exception {e}: /dev/shm/{script}.log permission denied")
 
 # logger.debug('This is a debug message')
 # logger.info('This is an info message')

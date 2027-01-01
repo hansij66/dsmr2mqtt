@@ -17,6 +17,10 @@
   V1.1.5: Fix MQTT_ERR_NOMEM
   v1.1.6: Add clean session
   v2.0.0: Parameterize clean session; remove mqtt-rate
+  v3.0.0: Add MQTTv5 support & paho 2.0.0
+  v4.0.0: Phase out paho 1.5.1
+
+
 
   LIMITATIONS
   * Only transport = TCP supported; websockets is not supported
@@ -48,9 +52,13 @@ import threading
 import random
 import string
 import socket
+from typing import Optional
 import paho.mqtt.client as mqtt_client
 import paho.mqtt as paho_mqtt
-from pkg_resources import parse_version
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.properties import Properties
+from paho.mqtt.enums import MQTTProtocolVersion
+from packaging.version import parse as parse_version
 
 # Logging
 import __main__
@@ -69,16 +77,16 @@ logger = logging.getLogger(script + "." + __name__)
 
 class MQTTClient(threading.Thread):
   def __init__(self,
-               mqtt_broker,
-               mqtt_stopper,
-               mqtt_port=1883,
-               mqtt_client_id=None,
-               mqtt_qos=1,
-               mqtt_cleansession=True,
-               mqtt_protocol=mqtt_client.MQTTv311,
-               username="",
-               password="",
-               worker_threads_stopper=None):
+               mqtt_broker: str,
+               mqtt_stopper: threading.Event,
+               mqtt_port: int = 1883,
+               mqtt_client_id: str = "",
+               mqtt_qos: int = 1,
+               mqtt_cleansession: bool = True,
+               mqtt_protocol: MQTTProtocolVersion = mqtt_client.MQTTv311,
+               username: str = "",
+               password: str = "",
+               worker_threads_stopper: Optional[threading.Event] = None) -> None:
 
     """
     Args:
@@ -107,13 +115,15 @@ class MQTTClient(threading.Thread):
     self.__mqtt_stopper = mqtt_stopper
     self.__mqtt_port = mqtt_port
 
+    # Maintain a mqtt message count
+    self.__mqtt_counter = 0
+
     # Generate random client id if not specified;
     # Basename ('script', from log module) and extended with 10 random characters
-    if mqtt_client_id is None:
-      self.__mqtt_client_id = script + '_' + ''.join(random.choice(string.ascii_lowercase) for _i in range(10))
-    else:
-      self.__mqtt_client_id = mqtt_client_id
-
+    if mqtt_client_id == "":
+      suffix = ''.join(random.choice(string.ascii_lowercase) for _i in range(10))
+      mqtt_client_id = f"{script}_{suffix}"
+    self.__mqtt_client_id = mqtt_client_id
     logger.info(f"MQTT Client ID = {self.__mqtt_client_id}")
 
     self.__qos = mqtt_qos
@@ -125,27 +135,19 @@ class MQTTClient(threading.Thread):
     else:
       self.__worker_threads_stopper = worker_threads_stopper
 
-    # Check if installed paho-mqtt version supports MQTT v5
-    # Demote to v311 if wrong version is installed
-    if self.__mqtt_protocol == mqtt_client.MQTTv5:
-      if parse_version(f"{paho_mqtt.__version__}") < parse_version("1.5.1"):
-        logger.warning(f"Incorrect paho-mqtt version ({paho_mqtt.__version__}) to support MQTT v5, "
-                       f"reverting to MQTT v311")
-        self.__mqtt_protocol = mqtt_client.MQTTv311
-
-    # clean_session is only implemented for MQTT v3
-    if self.__mqtt_protocol == mqtt_client.MQTTv311 or self.__mqtt_protocol == mqtt_client.MQTTv31:
-      self.__mqtt = mqtt_client.Client(self.__mqtt_client_id,
-                                       clean_session=mqtt_cleansession,
-                                       protocol=self.__mqtt_protocol)
-    elif self.__mqtt_protocol == mqtt_client.MQTTv5:
-      self.__mqtt = mqtt_client.Client(self.__mqtt_client_id,
-                                       protocol=self.__mqtt_protocol)
-    else:
-      logger.error(f"Unknown MQTT protocol version {mqtt_protocol}....exit")
+    paho_version = parse_version(f"{paho_mqtt.__version__}")
+    if paho_version < parse_version("2.0.0"):
+      logger.error(f"PAHO version {paho_version} is not supported....exit")
       self.__worker_threads_stopper.set()
       self.__mqtt_stopper.set()
       return
+
+    # clean_session is only implemented for MQTT v3
+    is_MQTTv3 = self.__mqtt_protocol in (mqtt_client.MQTTv311, mqtt_client.MQTTv31)
+    self.__mqtt = mqtt_client.Client(callback_api_version=mqtt_client.CallbackAPIVersion.VERSION2,
+                                     client_id=self.__mqtt_client_id,
+                                     clean_session=mqtt_cleansession if is_MQTTv3 else None,
+                                     protocol=self.__mqtt_protocol)
 
     # Indicate whether thread has started - run() has been called
     self.__run = False
@@ -157,7 +159,7 @@ class MQTTClient(threading.Thread):
     # Client remains disconnected for more than MQTT_CONNECTION_TIMEOUT seconds
     self.__MQTT_CONNECTION_TIMEOUT = 60
 
-    # Call back functions
+    # Callback functions
     self.__mqtt.on_connect = self.__on_connect
     self.__mqtt.on_disconnect = self.__on_disconnect
     self.__mqtt.on_message = self.__on_message
@@ -166,13 +168,7 @@ class MQTTClient(threading.Thread):
 #    self.__mqtt.on_publish = self.__on_publish
 #    self.__mqtt.on_log = self.__on_log
 
-    if self.__mqtt_protocol == mqtt_client.MQTTv311 or self.__mqtt_protocol == mqtt_client.MQTTv31:
-      self.__mqtt.on_subscribe = self.__on_subscribe_v31
-    elif self.__mqtt_protocol == mqtt_client.MQTTv5:
-      self.__mqtt.on_subscribe = self.__on_subscribe_v5
-    else:
-      self.__mqtt.on_subscribe = None
-
+    self.__mqtt.on_subscribe = self.__on_subscribe
     self.__mqtt.on_unsubscribe = self.__on_unsubscribe
 
     # Not yet implemented
@@ -187,9 +183,6 @@ class MQTTClient(threading.Thread):
     # In some cases, a MQTT_ERR_NOMEM is not recovered automatically
     self.__disconnect_start_time = int(time.time())
 
-    # Maintain a mqtt message count
-    self.__mqtt_counter = 0
-
     self.__mqtt.username_pw_set(username, password)
 
     # status topic & message
@@ -197,7 +190,6 @@ class MQTTClient(threading.Thread):
     self.__status_payload = None
     self.__status_retain = None
 
-    #######
     # Trigger to clients/threads to indicate that message is received and stored in queue
     self.__message_trigger = None
 
@@ -211,7 +203,7 @@ class MQTTClient(threading.Thread):
     logger.debug(f">>")
     logger.info(f"Shutting down MQTT Client... {self.__mqtt_counter} MQTT messages have been published")
 
-  def __internet_on(self):
+  def __is_mqtt_server_alive(self) -> bool:
     """
       Test if there is connectivity with the MQTT broker
 
@@ -226,14 +218,18 @@ class MQTTClient(threading.Thread):
       # Format: s.connect((HOST, PORT))
       s.connect((f"{self.__mqtt_broker}", int(self.__mqtt_port)))
       s.shutdown(socket.SHUT_RDWR)
-      logger.debug(f"Internet connectivity to MQTT broker {self.__mqtt_broker} at port {self.__mqtt_port} available")
+      logger.debug(f"Connectivity to MQTT broker {self.__mqtt_broker} at port {self.__mqtt_port} available")
       return True
     except Exception as e:
-      logger.info(f"Internet connectivity to MQTT broker {self.__mqtt_broker} at port {self.__mqtt_port} "
-                  f"NOT yet available; Exception {e}")
+      logger.info(f"Connectivity to MQTT broker {self.__mqtt_broker} at port {self.__mqtt_port} "
+                  f"not yet available; Exception {e}")
       return False
 
-  def __set_connected_flag(self, flag=True):
+  def __set_connected_flag(self, flag:bool=True) -> None:
+    """
+      Set connected status flag
+      and in case of a disconnect, log the time when disconnect occurs.
+    """
     logger.debug(f">> flag={flag}; current __connected_flag={self.__connected_flag}")
 
     # if flag == False and __connected_flag == True; start trigger
@@ -242,17 +238,31 @@ class MQTTClient(threading.Thread):
       logger.debug("Disconnect TIMER started")
 
     self.__connected_flag = flag
-    return
+    return None
 
-  def __on_connect(self, _client, userdata, flags, rc, _properties=None):
+  def __is_disconnect_timeout(self) -> bool:
+    """
+    Test if disconnected AND disconnect timer has timed out
+    :return: true when disconnect timer has timed out
+    """
+    if not self.__connected_flag:
+      disconnect_time = int(time.time()) - self.__disconnect_start_time
+      logger.debug(f"Disconnect TIMER = {disconnect_time}")
+      if disconnect_time > self.__MQTT_CONNECTION_TIMEOUT:
+        return True
+
+    return False
+
+  # def __on_connect(self, _client, userdata, flags, rc, _properties=None):
+  def __on_connect(self, _client, _userdata, _flags, _reason_code, _properties) -> None:
     """
     Callback: when the client receives a CONNACK response from the broker.
 
     Args:
       :param ? _client: the client instance for this callback
-      :param ? userdata: the private user data as set in Client()
-      :param dict flags: response flags sent by the broker
-      :param int rc: the connection result --> connack_dict
+      :param ? _userdata: the private user data as set in Client()
+      :param dict _flags: response flags sent by the broker
+      :param ? _reason_code: the connection result
       :param _properties: The MQTT v5.0 properties received from the broker.  A
               list of Properties class instances.
 
@@ -260,8 +270,13 @@ class MQTTClient(threading.Thread):
       None
     """
     logger.debug(f">>")
-    if rc == mqtt_client.CONNACK_ACCEPTED:
-      logger.debug(f"Connected: userdata={userdata}; flags={flags}; rc={rc}: {mqtt_client.connack_string(rc)}")
+
+    if _reason_code.is_failure:
+      logger.error(f"userdata={_userdata}; flags={_flags}; reason code={_reason_code}, {_reason_code.getName()}")
+      self.__set_connected_flag(False)
+
+    elif _reason_code == 0:
+      logger.debug(f"Connected: userdata={_userdata}; flags={_flags}; reason code={_reason_code}")
       self.__set_connected_flag(True)
       self.__set_status()
 
@@ -270,120 +285,131 @@ class MQTTClient(threading.Thread):
         logger.debug(f"Resubscribe topic: {topic}")
         self.__mqtt.subscribe(topic, self.__qos)
 
-    else:
-      logger.error(f"userdata={userdata}; flags={flags}; rc={rc}: {mqtt_client.connack_string(rc)}")
-      self.__set_connected_flag(False)
+    return None
 
-  def __on_disconnect(self, _client, userdata, rc, _properties=None):
+  # def __on_disconnect(self, _client, userdata, rc, _properties=None):
+  def __on_disconnect(self, _client, _userdata, _disconnect_flags, _reason_code, _properties=None) -> None:
     """
     Callback: called when the client disconnects from the broker.
 
     Args:
       :param ? _client: the client instance for this callback
-      :param ? userdata: the private user data as set in Client()
-      :param int rc: the disconnection result --> rc_dict
+      :param ? _userdata: the private user data as set in Client()
+      :param ? _disconnect_flags
+      :param ? _reason_code: the disconnection result
       :param _properties: The MQTT v5.0 properties received from the broker.  A
               list of Properties class instances.
 
     Returns:
       None
     """
-    if rc != mqtt_client.MQTT_ERR_SUCCESS:
-      logger.warning(f"Unexpected disconnect, userdata = {userdata}; rc = {rc}: {mqtt_client.error_string(rc)}")
-    else:
-      logger.info(f"Expected disconnect, userdata = {userdata}; rc = {rc}: {mqtt_client.error_string(rc)}")
+
+    if _reason_code.is_failure:
+      logger.warning(f"Unexpected disconnect, userdata = {_userdata}; "
+                     f"flags = {_disconnect_flags}; reason code = {_reason_code}")
+
+    elif _reason_code == 0:
+      logger.debug(f"Disconnected: userdata = {_userdata}; flags = {_disconnect_flags}; reason code = {_reason_code}")
 
     self.__set_connected_flag(False)
-    return
+    return None
 
-  def __on_message(self, _client, _userdata, message):
+  def __on_message(self, _client, _userdata, _message) -> None:
     """
     :param _client:
     :param _userdata:
-    :param message: Queue()
+    :param _message: Queue()
     :return:
     """
-    logger.debug(f">> message = {message.topic}  {message.payload}")
+    logger.debug(f">> message = {_message.topic}  {_message.payload}")
 
-    self.__subscribed_queue.put(message)
+    self.__subscribed_queue.put(_message)
 
     # set event that message has been received
     if self.__message_trigger is not None:
       self.__message_trigger.set()
 
-  def __on_publish(self, _client, userdata, mid):
+    return None
+
+  def __on_publish(self, _client, _userdata, _mid, _reason_code, properties) -> None:
     """
     Callback: when a message that was to be sent using the publish() call has completed transmission to the broker.
 
     Args:
       :param ? _client: the client instance for this callback
-      :param ? userdata: the private user data as set in Client()
-      :param ? mid: matches the mid-variable returned from the corresponding publish()
+      :param ? _userdata: the private user data as set in Client()
+      :param ? _mid: matches the mid-variable returned from the corresponding publish()
 
     Returns:
       None
     """
-    logger.debug(f"userdata={userdata}; mid={mid}")
+
+    if _reason_code.is_failure:
+      logger.warning(f"Publish error: userdata = {_userdata}; mid = {_mid}; "
+                     f"reason code = {_reason_code} {_reason_code.getName()}")
+
+    elif _reason_code == 0:
+      logger.debug(f"Publish successful: userdata = {_userdata}; mid = {_mid}; "
+                   f"reason code = {_reason_code} {_reason_code.getName()}")
+
     return None
 
-  def __on_subscribe_v5(self, _client, _userdata, mid, reasoncodes, _properties=None):
+  def __on_subscribe(self, _client, _userdata, _mid: int, _reason_code_list, _properties=None) -> None:
     """
     :param _client: The client instance for this callback
     :param _userdata: The private user data as set in Client() or userdata_set()
-    :param mid: Matches the mid-variable returned from the corresponding subscribe() call.
-    :param reasoncodes: The MQTT v5.0 reason codes received from the broker for each
+    :param _mid: Matches the mid-variable returned from the corresponding subscribe() call.
+    :param _reason_code_list: The MQTT v5.0 reason codes received from the broker for each
                         subscription.  A list of ReasonCodes instances.
     :param _properties: The MQTT v5.0 properties received from the broker.  A
                       list of Properties class instances.
     :return:
     """
-    logger.debug(f"Subscribed mid variable: {mid}")
 
-    for rc in reasoncodes:
-      logger.debug(f"reasonCode = {rc}")
+    for rc in _reason_code_list:
+      if rc.is_failure:
+        logger.warning(f"Subscription rejected: {rc} (code: {rc.value})")
+      else:
+        logger.debug(f"Subscribed with QoS: {rc.value}")
 
-  def __on_subscribe_v31(self, _client, _userdata, mid, granted_qos):
+    return None
+
+  def __on_unsubscribe(self, _client, _userdata, _mid, _reason_code_list, _properties=None) -> None:
     """
     :param _client:
     :param _userdata:
-    :param mid:
-    :param granted_qos: list of integers that give the QoS level the broker has
-                        granted for each of the different subscription requests.
-    :return:
-    """
-    logger.debug(f"Subscribed mid variable: {mid}")
-
-    for qos in granted_qos:
-      logger.debug(f"Granted QoS = {qos}")
-
-  def __on_unsubscribe(self, _client, _userdata, mid, _properties=None, _reasoncode=None):
-    """
-    :param _client:
-    :param _userdata:
-    :param mid:
-    :param _reasoncode:
+    :param _mid:
+    :param _reason_code_list:
     :param _properties: The MQTT v5.0 properties received from the broker.  A
            list of Properties class instances.
     :return:
     """
-    logger.debug(f">> Unsubscribed: {mid}")
 
-  def __on_log(self, client, _userdata, level, buf):
+    for rc in _reason_code_list:
+      if rc.is_failure:
+        logger.warning(f"Unsubscribing {_mid} rejected: {rc}; code: {rc.value}")
+      else:
+        logger.debug(f"Unsubscribed {_mid}")
+
+    return None
+
+  def __on_log(self, _client, _userdata, _level, _buf) -> None:
     """
     Callback: when the client has log information.
 
     Args:
-      :param ? client:
+      :param ? _client:
       :param ? _userdata:
-      :param ? level: severity of the message
-      :param ? buf: message
+      :param ? _level: severity of the message
+      :param ? _buf: message
 
     Returns:
       None
     """
-    logger.debug(f"obj={client}; level={level}; buf={buf}")
+    logger.debug(f"obj={_client}; level={_level}; buf={_buf}")
+    return None
 
-  def __set_status(self):
+  def __set_status(self) -> None:
     """
     Publish MQTT status message
     :return: None
@@ -393,9 +419,9 @@ class MQTTClient(threading.Thread):
     if self.__status_topic is not None:
       self.do_publish(self.__status_topic, self.__status_payload, self.__status_retain)
 
-    return
+    return None
 
-  def set_status(self, topic, payload=None, retain=False):
+  def set_status(self, topic: str, payload: str = "", retain: bool = False) -> None:
     """
     Set status
     Will store status & resend on a reconnect
@@ -411,7 +437,9 @@ class MQTTClient(threading.Thread):
     self.__status_retain = retain
     self.__set_status()
 
-  def will_set(self, topic, payload=None, qos=1, retain=False):
+    return None
+
+  def will_set(self, topic: str, payload: str = "", qos: int = 1, retain: bool = False) -> None:
     """
     Set last will/testament
     It is advised to call before self.run() is called
@@ -424,12 +452,18 @@ class MQTTClient(threading.Thread):
     """
     logger.debug(f">>")
 
+    # Indicate whether thread has started - run() has been called
+    # If you call will_set() after connecting or starting the client loop (run(), connect(), loop_start(), etc.),
+    # the CONNECT packet has already been sent to the broker,
+    # meaning your Last Will will not be registered for the current session.
     if self.__run:
-      logger.warning(f"Last Will/testament is set after run() is called. Not advised per documentation")
+      logger.error(f"Last Will/testament is set after run() is called. Not advised per documentation")
 
     self.__mqtt.will_set(topic, payload, qos, retain)
 
-  def do_publish(self, topic, message, retain=False):
+    return None
+
+  def do_publish(self, topic: str, message: str, retain: bool = False) -> None:
     """
     Publish topic & message to MQTT broker
 
@@ -448,12 +482,14 @@ class MQTTClient(threading.Thread):
       self.__mqtt_counter += 1
 
       if mqttmessageinfo.rc != mqtt_client.MQTT_ERR_SUCCESS:
-        logger.warning(f"MQTT publish was not successfull, rc = {mqttmessageinfo.rc}: "
+        logger.warning(f"MQTT publish was not successful, rc = {mqttmessageinfo.rc}: "
                        f"{mqtt_client.error_string(mqttmessageinfo.rc)}")
     except ValueError:
       logger.warning("")
 
-  def set_message_trigger(self, subscribed_queue, trigger=None):
+    return None
+
+  def set_message_trigger(self, subscribed_queue, trigger=None) -> None:
     """
     Call before subscribing
     The received messages are stored in a queue
@@ -472,9 +508,9 @@ class MQTTClient(threading.Thread):
       logger.debug(f"Resubscribe topic: {topic}")
       self.__mqtt.subscribe(topic, self.__qos)
 
-    return
+    return None
 
-  def subscribe(self, topic):
+  def subscribe(self, topic) -> None:
     logger.debug(f">> topic = {topic}")
 
     # Add to subscribed topic to queue (for resubscribing when reconnecting)
@@ -482,7 +518,7 @@ class MQTTClient(threading.Thread):
 
     if self.__subscribed_queue is None:
       logger.error(f"Subscription message queue has not been set --> call set_message_trigger")
-      return
+      return None
 
     # Subscribing will not work if client is not connected
     # Wait till there is a connection
@@ -492,9 +528,9 @@ class MQTTClient(threading.Thread):
     #  time.sleep(0.1)
 
     self.__mqtt.subscribe(topic, self.__qos)
-    return
+    return None
 
-  def unsubscribe(self, topic):
+  def unsubscribe(self, topic) -> None:
     """
     Unsubscribe topic
     Use exactly same topic as with subscribe, otherwise topic will not be removed
@@ -511,16 +547,15 @@ class MQTTClient(threading.Thread):
     except ValueError:
       logger.warning(f"MQTT client was not subscribed to topic '{topic}'; "
                      f"did you use exact same topic as when subscribing?")
-    return
+    return None
 
-  def run(self):
+  def run(self) -> None:
     logger.info(f"Broker = {self.__mqtt_broker}>>")
-    self.__run = True
 
-    # Wait till there is network connectivity to mqtt broker
+    # Wait till there is network connectivity to MQTT broker
     # Start with a small delay and incrementally (+20%) make larger
     delay = 0.1
-    while not self.__internet_on():
+    while not self.__is_mqtt_server_alive():
       time.sleep(delay)
       delay = delay * 1.2
 
@@ -529,36 +564,41 @@ class MQTTClient(threading.Thread):
         logger.error(f"No internet connection - EXIT")
         self.__mqtt_stopper.set()
         self.__worker_threads_stopper.set()
-        return
+        return None
 
     try:
+      # Indicate whether thread has started - run() has been called
+      self.__run = True
+
       # Options functions to be called before connecting
-      # Set queue to unlimitted (=65535) when qos>0
+      # Set queue to unlimited (=65535)
       self.__mqtt.max_queued_messages_set(0)
       self.__mqtt.reconnect_delay_set(min_delay=1, max_delay=360)
 
       # clean_session is only implemented for MQTT v3
-      if self.__mqtt_protocol == mqtt_client.MQTTv311 or self.__mqtt_protocol == mqtt_client.MQTTv31:
+      if self.__mqtt_protocol in (mqtt_client.MQTTv311, mqtt_client.MQTTv31):
         self.__mqtt.connect_async(host=self.__mqtt_broker,
                                   port=self.__mqtt_port,
                                   keepalive=self.__keepalive)
+
       elif self.__mqtt_protocol == mqtt_client.MQTTv5:
+        properties = Properties(PacketTypes.CONNECT)
+
         if self.__mqtt_cleansession:
-          # TODO
-          # For clean_start set to True or Start_first_Only, a session expiry interval
-          # has to be set via properties object
-          # This is not yet implemented
-          self.__mqtt.connect_async(host=self.__mqtt_broker,
-                                    port=self.__mqtt_port,
-                                    keepalive=self.__keepalive,
-                                    clean_start=mqtt_client.MQTT_CLEAN_START_FIRST_ONLY,
-                                    properties=None)
+          # Equivalent to v3 clean_session=True: discard old session, expire immediately on disconnect
+          clean_start = True
+          properties.SessionExpiryInterval = 0
         else:
-          self.__mqtt.connect_async(host=self.__mqtt_broker,
-                                    port=self.__mqtt_port,
-                                    keepalive=self.__keepalive,
-                                    clean_start=False,
-                                    properties=None)
+          # Equivalent to v3 clean_session=False: resume session, never expire on disconnect
+          clean_start = False
+          # properties.SessionExpiryInterval = 0xFFFFFFFF  # Or a finite value in seconds (e.g., 3600)
+          properties.SessionExpiryInterval = 3600  # Or a finite value in seconds (e.g., 3600)
+
+        self.__mqtt.connect_async(host=self.__mqtt_broker,
+                                  port=self.__mqtt_port,
+                                  keepalive=self.__keepalive,
+                                  clean_start=clean_start,
+                                  properties=None)
       else:
         logger.error(f"Unknown MQTT protocol version {self.__mqtt_protocol}....exit")
         self.__worker_threads_stopper.set()
@@ -569,7 +609,7 @@ class MQTTClient(threading.Thread):
       self.__mqtt.disconnect()
       self.__mqtt_stopper.set()
       self.__worker_threads_stopper.set()
-      return
+      return None
 
     else:
       logger.info(f"Start mqtt loop...")
@@ -582,17 +622,20 @@ class MQTTClient(threading.Thread):
       # Check connection status
       # If disconnected time exceeds threshold
       # then reconnect
-      if not self.__connected_flag:
-        disconnect_time = int(time.time()) - self.__disconnect_start_time
-        logger.debug(f"Disconnect TIMER = {disconnect_time}")
-        if disconnect_time > self.__MQTT_CONNECTION_TIMEOUT:
-          try:
-            self.__mqtt.reconnect()
-          except Exception as e:
-            logger.exception(f"Exception {format(e)}")
+      #if not self.__connected_flag:
+        #disconnect_time = int(time.time()) - self.__disconnect_start_time
+        #logger.debug(f"Disconnect TIMER = {disconnect_time}")
+        #if disconnect_time > self.__MQTT_CONNECTION_TIMEOUT:
 
-            # reconnect failed....reset disconnect time, and retry after self.__MQTT_CONNECTION_TIMEOUT
-            self.__disconnect_start_time = int(time.time())
+      # test if disconnected and disconnect timer has timed out
+      if self.__is_disconnect_timeout():
+        try:
+          self.__mqtt.reconnect()
+        except Exception as e:
+          logger.exception(f"Exception {format(e)}")
+
+          # reconnect failed....reset disconnect time, and retry after self.__MQTT_CONNECTION_TIMEOUT
+          self.__disconnect_start_time = int(time.time())
 
       time.sleep(0.1)
 
@@ -606,3 +649,4 @@ class MQTTClient(threading.Thread):
     logger.info(f"Shutting down MQTT Client... {self.__mqtt_counter} MQTT messages have been published")
 
     logger.info(f"<<")
+    return None

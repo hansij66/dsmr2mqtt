@@ -25,15 +25,16 @@ Only dsmr v50 is implemented; other versions can be supported by adapting dsmr50
         GNU General Public License for more details.
 
         You should have received a copy of the GNU General Public License
-        along with this program.  If not, see <http://www.gnu.org/licenses/>.
+        along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """
 
-__version__ = "4.0.2"
-__author__  = "Hans IJntema"
+__version__ = "5.0.0RC4"
+__author__ = "Hans IJntema"
 __license__ = "GPLv3"
 
 import signal
+from types import FrameType
 import socket
 import time
 import sys
@@ -49,16 +50,12 @@ import mqtt as mqtt
 from log import logger
 logger.setLevel(cfg.loglevel)
 
-# DEFAULT exit code
-# status=1/FAILURE
-__exit_code = 1
-
 # ------------------------------------------------------------------------------------
 # Instance running?
 # ------------------------------------------------------------------------------------
 import os
-script=os.path.basename(__file__)
-script=os.path.splitext(script)[0]
+script = os.path.basename(__file__)
+script = os.path.splitext(script)[0]
 
 # Ensure that only one instance is started
 if sys.platform == "linux":
@@ -67,27 +64,19 @@ if sys.platform == "linux":
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     # Create an abstract socket, by prefixing it with null.
     s.bind(lockfile)
-    logger.info( f"Starting {__file__}; version = {__version__}" )
+    logger.info(f"Starting {__file__}; version = {__version__}")
   except IOError as err:
-    logger.info( f"{lockfile} already running. Exiting; {err}" )
+    logger.info(f"{lockfile} already running. Exiting; {err}")
     sys.exit(1)
 
-
-def close():
-  """
-  Args:
-
-  Returns:
-    None
-  """
-
-  logger.info(f"Exitcode = {__exit_code} >>")
-  sys.exit(__exit_code)
-
-
 # ------------------------------------------------------------------------------------
-# LATE GLOBALS
+# GLOBALS
 # ------------------------------------------------------------------------------------
+
+# DEFAULT exit code
+# status=1/FAILURE
+__exit_code = 1
+
 trigger = threading.Event()
 t_threads_stopper = threading.Event()
 t_mqtt_stopper = threading.Event()
@@ -115,26 +104,27 @@ t_parse = convert.ParseTelegrams(trigger, t_threads_stopper, t_mqtt, telegram)
 t_discovery = ha.Discovery(t_threads_stopper, t_mqtt, __version__)
 
 
-def exit_gracefully(signal, stackframe):
+def exit_gracefully(sig: int, stackframe: FrameType | None) -> None:
   """
   Exit_gracefully
 
   Keyword arguments:
-    :param int signal: the associated signalnumber
+    :param int sig: the associated signalnumber
     :param str stackframe: current stack frame
     :return:
   """
-
-  logger.debug(f"Signal {signal}: >>")
+  global __exit_code
+  logger.debug(f"Signal {sig}: >>")
 
   # status=0/SUCCESS
   __exit_code = 0
 
   t_threads_stopper.set()
   logger.info("<<")
+  return None
 
 
-def main():
+def main() -> None:
   logger.debug(">>")
 
   logger.info(f"P1 serial port = {cfg.ser_port}")
@@ -170,8 +160,20 @@ def main():
   time.sleep(1)
   t_mqtt_stopper.set()
 
-  logger.debug("<<" )
-  return
+  logger.debug("<<")
+  return None
+
+
+def close() -> None:
+  """
+  Args:
+
+  Returns:
+    None
+  """
+  global __exit_code
+  logger.info(f"Exitcode = {__exit_code} >>")
+  sys.exit(__exit_code)
 
 
 # ------------------------------------------------------------------------------------

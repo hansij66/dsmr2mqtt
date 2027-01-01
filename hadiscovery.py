@@ -36,8 +36,18 @@ logger = logging.getLogger(script + "." + __name__)
 
 
 class Discovery(threading.Thread):
+  """
+  Publishes Home Assistant MQTT discovery configuration for DSMR telemetry.
 
-  def __init__(self, stopper, mqtt, version):
+  Maintains a background discovery publisher that builds Home Assistant sensor
+  configuration payloads from DSMR definitions and publishes them to MQTT at the
+  configured discovery interval. The publisher can also remove retained discovery
+  configuration when configured to do so.
+
+  Attributes:
+      None.
+  """
+  def __init__(self, stopper, mqtt, version: str) -> None:
     """
     class init
 
@@ -55,16 +65,28 @@ class Discovery(threading.Thread):
     self.__interval = 3600 / cfg.HA_DISCOVERY_RATE
     self.__lastmqtt = 0
     self.__listofjsondicts = list()
+    return
 
-  def __del__(self):
+  def __del__(self) -> None:
     logger.debug(">>")
+    return None
 
-  def __create_discovery_JSON(self):
+  def __create_discovery_JSON(self) -> None:
     """
-      Create the HA/MQTT Autodiscovery messages
+    Builds Home Assistant MQTT discovery payloads for the DSMR sensor set.
+
+    Creates the base device status discovery payload and then processes enabled
+    DSMR definitions to create sensor discovery payloads. Each generated payload
+    contains MQTT topic information, display metadata, value and availability
+    templates, Home Assistant unit metadata, and device classification data where
+    the configured measurement unit is recognized.
+
+    The generated payloads are added to the object's discovery payload collection
+    for later publication or processing.
 
     Returns:
-      None
+        No value is returned.
+
     """
     d = {}  # d = dict() does not work....
 
@@ -102,7 +124,7 @@ class Discovery(threading.Thread):
         if len(tag_matches) == len(description_matches) == re.compile(regex).groups:
           while i < re.compile(regex).groups:
             d = {}
-            d["unique_id"] = tag_matches[i]
+            d["unique_id"] = tag_matches[i] + cfg.HA_ID
             d["state_topic"] = cfg.MQTT_TOPIC_PREFIX + "/" + dsmr.definition[index][dsmr.MQTT_TOPIC]
             d["name"] = description_matches[i]
 
@@ -111,7 +133,18 @@ class Discovery(threading.Thread):
             else:
               d["unit_of_measurement"] = ""
 
-            d["value_template"] = "{{ value_json." + tag_matches[i] + " }}"
+            # d["value_template"] = "{{ value_json." + tag_matches[i] + " }}"
+
+            # From lau85
+            # to avoid warnings in homeassistant logs when tag is missing.
+            key = tag_matches[i]
+            d["value_template"] = (
+              "{% if '" + key + "' in value_json %}"
+              "{{ value_json." + key + " }}"
+              "{% else %}{{ none }}{% endif %}"
+            )
+
+            d["availability_template"] = "{{ '" + key + "' in value_json }}"
 
             # Define here all the units that are measured by the meter and that are
             # supported in HA as available device classes
@@ -123,13 +156,13 @@ class Discovery(threading.Thread):
               d["state_class"] = "total"
             elif d["unit_of_measurement"] == "W":
               d["device_class"] = "POWER"
-#              d["state_class"] = "measurement"
+              d["state_class"] = "measurement"
             elif d["unit_of_measurement"] == "A":
               d["device_class"] = "CURRENT"
 #              d["state_class"] = "measurement"
             elif d["unit_of_measurement"] == "V":
               d["device_class"] = "VOLTAGE"
-#              d["state_class"] = "measurement"
+              d["state_class"] = "measurement"
             elif d["unit_of_measurement"] == "m3" or d["unit_of_measurement"] == "m\u00b3":
               d["device_class"] = "GAS"
               d["state_class"] = "total"
@@ -142,6 +175,8 @@ class Discovery(threading.Thread):
             i += 1
 
             d["icon"] = dsmr.definition[index][dsmr.HA_ICON]
+
+            # append HA_ID (in simulation mode,easy to identify & remove in HA))
             d["device"] = {"identifiers": ["dsmr" + cfg.HA_ID]}
 
             # logger.debug(f'LOGGER: %s', d)
@@ -150,9 +185,12 @@ class Discovery(threading.Thread):
 
             self.__listofjsondicts.append(d)
         else:
-          logger.warning(f'WARNING: entries in the DSMR50.py file do not contain equal amounts for tag = {tag}, regex = {regex} and description = {description}')
+          logger.warning(f'WARNING: entries in the DSMR50.py file do not contain equal amounts for tag = {tag}, '
+                         f'regex = {regex} and description = {description}')
 
-  def run(self):
+    return None
+
+  def run(self) -> None:
     """
 
     Returns:
@@ -185,3 +223,5 @@ class Discovery(threading.Thread):
       for _dict in self.__listofjsondicts:
         topic = "homeassistant/sensor/" + cfg.MQTT_TOPIC_PREFIX + "/" + _dict["unique_id"] + "/config"
         self.__mqtt.do_publish(topic, "")
+
+    return None
